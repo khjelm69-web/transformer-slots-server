@@ -5,28 +5,37 @@ import time
 import hmac
 import hashlib
 import secrets
-import sqlite3
 import random
 from datetime import date
 from contextlib import contextmanager
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.errors import UniqueViolation
 
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel
 
 # ==========================================
-# TRANSFORMERS SLOTS - ONLINE SERVER V1.0
+# TRANSFORMERS SLOTS - ONLINE SERVER V2.0
+# Neon PostgreSQL edition
 # ==========================================
 
 app = FastAPI(title="Transformers Slots API")
 
-DATABASE = os.getenv("DATABASE_PATH", "transformers_slots.db")
-SECRET = os.getenv("SECRET_KEY", "development-only-change-this")
+DATABASE_URL = os.getenv("DATABASE_URL")
+SECRET = os.getenv("SECRET_KEY")
+
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is missing.")
+
+if not SECRET or len(SECRET) < 32:
+    raise RuntimeError("SECRET_KEY must be at least 32 characters.")
 
 HOURLY_REWARD = 100
 HOURLY_SECONDS = 3600
 SPIN_COST = 50
 
-# Capsule probabilities
 CAPSULE_ODDS = {
     "Basic": 40,
     "Rare": 25,
@@ -36,11 +45,9 @@ CAPSULE_ODDS = {
     "Godly": 2
 }
 
-# Transformer collection
 TRANSFORMERS = {
     "Common": [
-        "Hound", "Brawn", "Blaster",
-        "Perceptor", "Kup"
+        "Hound", "Brawn", "Blaster", "Perceptor", "Kup"
     ],
     "Rare": [
         "Sideswipe", "Jetfire", "Springer",
@@ -70,66 +77,73 @@ CAPSULE_CONTENTS = {
     "Godly": {"Legendary": 10, "Mythic": 60, "Godly": 30}
 }
 
+
 # ==========================================
 # DATABASE
 # ==========================================
 
 @contextmanager
 def database():
-    connection = sqlite3.connect(DATABASE)
-    connection.row_factory = sqlite3.Row
-    try:
+    with psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row
+    ) as connection:
         yield connection
-        connection.commit()
-    finally:
-        connection.close()
 
 
 def initialise_database():
     with database() as db:
-        db.executescript("""
+        db.execute("""
         CREATE TABLE IF NOT EXISTS players (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE COLLATE NOCASE NOT NULL,
+            id BIGSERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
             password_hash TEXT NOT NULL,
-            energon INTEGER NOT NULL DEFAULT 0,
-            last_hourly REAL NOT NULL DEFAULT 0,
-            spins INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL
-        );
+            energon BIGINT NOT NULL DEFAULT 0,
+            last_hourly DOUBLE PRECISION NOT NULL DEFAULT 0,
+            spins BIGINT NOT NULL DEFAULT 0,
+            created_at DOUBLE PRECISION NOT NULL
+        )
+        """)
 
+        db.execute("""
         CREATE TABLE IF NOT EXISTS collection (
-            player_id INTEGER NOT NULL,
+            player_id BIGINT NOT NULL REFERENCES players(id),
             transformer TEXT NOT NULL,
             rarity TEXT NOT NULL,
-            obtained_at REAL NOT NULL,
-            UNIQUE(player_id, transformer),
-            FOREIGN KEY(player_id) REFERENCES players(id)
-        );
+            obtained_at DOUBLE PRECISION NOT NULL,
+            UNIQUE(player_id, transformer)
+        )
+        """)
 
+        db.execute("""
         CREATE TABLE IF NOT EXISTS trades (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender_id INTEGER NOT NULL,
-            target_id INTEGER NOT NULL,
+            id BIGSERIAL PRIMARY KEY,
+            sender_id BIGINT NOT NULL REFERENCES players(id),
+            target_id BIGINT NOT NULL REFERENCES players(id),
             offered TEXT NOT NULL,
             requested TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
-            created_at REAL NOT NULL
-        );
+            created_at DOUBLE PRECISION NOT NULL
+        )
+        """)
 
+        db.execute("""
         CREATE TABLE IF NOT EXISTS showcases (
-            player_id INTEGER PRIMARY KEY,
+            player_id BIGINT PRIMARY KEY REFERENCES players(id),
             transformer TEXT NOT NULL
-        );
+        )
+        """)
 
+        db.execute("""
         CREATE TABLE IF NOT EXISTS quiz_sessions (
             id TEXT PRIMARY KEY,
-            player_id INTEGER NOT NULL,
+            player_id BIGINT NOT NULL REFERENCES players(id),
             questions TEXT NOT NULL,
             answers TEXT NOT NULL,
             completed INTEGER NOT NULL DEFAULT 0,
-            quiz_date TEXT NOT NULL
-        );
+            quiz_date TEXT NOT NULL,
+            UNIQUE(player_id, quiz_date)
+        )
         """)
 
 
@@ -170,6 +184,7 @@ class ShowcaseRequest(BaseModel):
 
 def hash_password(password):
     salt = secrets.token_bytes(16)
+
     hashed = hashlib.scrypt(
         password.encode(),
         salt=salt,
@@ -177,9 +192,8 @@ def hash_password(password):
         r=8,
         p=1
     )
-    return (
-        salt.hex() + ":" + hashed.hex()
-    )
+
+    return salt.hex() + ":" + hashed.hex()
 
 
 def verify_password(password, stored):
@@ -205,15 +219,18 @@ def verify_password(password, stored):
 def create_token(player_id):
     expires = int(time.time()) + 86400
     payload = f"{player_id}:{expires}"
+
     signature = hmac.new(
         SECRET.encode(),
         payload.encode(),
         hashlib.sha256
     ).hexdigest()
 
-    return secrets.token_urlsafe(8) + "." + (
-        payload.encode().hex()
-    ) + "." + signature
+    return (
+        secrets.token_urlsafe(8) + "." +
+        payload.encode().hex() + "." +
+        signature
+    )
 
 
 def authenticate(authorization):
@@ -225,6 +242,7 @@ def authenticate(authorization):
     try:
         nonce, encoded, signature = token.split(".")
         payload = bytes.fromhex(encoded).decode()
+
         player_id, expires = payload.split(":")
         player_id = int(player_id)
         expires = int(expires)
@@ -243,7 +261,7 @@ def authenticate(authorization):
 
         with database() as db:
             player = db.execute(
-                "SELECT * FROM players WHERE id=?",
+                "SELECT * FROM players WHERE id=%s",
                 (player_id,)
             ).fetchone()
 
@@ -263,32 +281,46 @@ def authenticate(authorization):
 # ==========================================
 
 def weighted_choice(options):
-    items = list(options.keys())
-    weights = list(options.values())
-    return random.choices(items, weights=weights, k=1)[0]
+    return random.choices(
+        list(options.keys()),
+        weights=list(options.values()),
+        k=1
+    )[0]
 
 
 def get_collection(player_id):
     with database() as db:
         rows = db.execute(
-            "SELECT transformer, rarity FROM collection "
-            "WHERE player_id=? ORDER BY obtained_at",
+            """SELECT transformer, rarity
+            FROM collection
+            WHERE player_id=%s
+            ORDER BY obtained_at""",
             (player_id,)
         ).fetchall()
 
     return [
-        {"name": row["transformer"], "rarity": row["rarity"]}
+        {
+            "name": row["transformer"],
+            "rarity": row["rarity"]
+        }
         for row in rows
     ]
 
 
-def owns_transformer(player_id, transformer):
-    with database() as db:
-        return db.execute(
-            "SELECT 1 FROM collection "
-            "WHERE player_id=? AND transformer=?",
-            (player_id, transformer)
-        ).fetchone() is not None
+def owns_transformer(db, player_id, transformer):
+    return db.execute(
+        """SELECT 1 FROM collection
+        WHERE player_id=%s AND transformer=%s""",
+        (player_id, transformer)
+    ).fetchone() is not None
+
+
+def get_rarity(transformer):
+    for rarity, bots in TRANSFORMERS.items():
+        if transformer in bots:
+            return rarity
+
+    raise HTTPException(400, "Unknown Transformer.")
 
 
 # ==========================================
@@ -300,12 +332,15 @@ def home():
     return {
         "game": "Transformers Slots",
         "status": "online",
-        "version": "1.0"
+        "version": "2.0"
     }
 
 
 @app.get("/api/v1/health")
 def health():
+    with database() as db:
+        db.execute("SELECT 1")
+
     return {"status": "online"}
 
 
@@ -315,40 +350,31 @@ def health():
 
 @app.post("/api/v1/auth/register")
 def register(data: AccountRequest):
-
     username = data.username.strip()
 
     if len(username) < 3 or len(username) > 20:
-        raise HTTPException(
-            400, "Username must be 3-20 characters."
-        )
+        raise HTTPException(400, "Username must be 3-20 characters.")
 
     if not username.replace("_", "").isalnum():
-        raise HTTPException(
-            400, "Use letters, numbers or underscores."
-        )
+        raise HTTPException(400, "Use letters, numbers or underscores.")
 
     if len(data.password) < 8:
-        raise HTTPException(
-            400, "Password must be at least 8 characters."
-        )
+        raise HTTPException(400, "Password must be at least 8 characters.")
 
-    with database() as db:
-        try:
+    try:
+        with database() as db:
             db.execute(
                 """INSERT INTO players
                 (username, password_hash, created_at)
-                VALUES (?, ?, ?)""",
+                VALUES (%s, %s, %s)""",
                 (
                     username,
                     hash_password(data.password),
                     time.time()
                 )
             )
-        except sqlite3.IntegrityError:
-            raise HTTPException(
-                409, "Username already exists."
-            )
+    except UniqueViolation:
+        raise HTTPException(409, "Username already exists.")
 
     return {"message": "Account created successfully!"}
 
@@ -359,19 +385,16 @@ def register(data: AccountRequest):
 
 @app.post("/api/v1/auth/login")
 def login(data: AccountRequest):
-
     with database() as db:
         player = db.execute(
-            "SELECT * FROM players WHERE username=?",
+            "SELECT * FROM players WHERE LOWER(username)=LOWER(%s)",
             (data.username.strip(),)
         ).fetchone()
 
     if not player or not verify_password(
         data.password, player["password_hash"]
     ):
-        raise HTTPException(
-            401, "Incorrect username or password."
-        )
+        raise HTTPException(401, "Incorrect username or password.")
 
     return {
         "access_token": create_token(player["id"]),
@@ -386,7 +409,6 @@ def login(data: AccountRequest):
 
 @app.get("/api/v1/player/me")
 def profile(authorization: str = Header(None)):
-
     player = authenticate(authorization)
     collection = get_collection(player["id"])
 
@@ -400,7 +422,6 @@ def profile(authorization: str = Header(None)):
 
 @app.get("/api/v1/player/collection")
 def collection(authorization: str = Header(None)):
-
     player = authenticate(authorization)
     bots = get_collection(player["id"])
 
@@ -416,13 +437,12 @@ def collection(authorization: str = Header(None)):
 
 @app.post("/api/v1/game/hourly")
 def hourly(authorization: str = Header(None)):
-
     player = authenticate(authorization)
     now = time.time()
 
     with database() as db:
         current = db.execute(
-            "SELECT * FROM players WHERE id=?",
+            "SELECT * FROM players WHERE id=%s FOR UPDATE",
             (player["id"],)
         ).fetchone()
 
@@ -431,12 +451,10 @@ def hourly(authorization: str = Header(None)):
         )
 
         if current["last_hourly"] == 0 or remaining <= 0:
-
             db.execute(
                 """UPDATE players
-                SET energon=energon+?,
-                    last_hourly=?
-                WHERE id=?""",
+                SET energon=energon+%s, last_hourly=%s
+                WHERE id=%s""",
                 (HOURLY_REWARD, now, player["id"])
             )
 
@@ -451,7 +469,7 @@ def hourly(authorization: str = Header(None)):
         return {
             "message": "Hourly reward not ready.",
             "energon": current["energon"],
-            "next_claim_seconds": int(remaining)
+            "next_claim_seconds": max(0, int(remaining))
         }
 
 
@@ -461,41 +479,29 @@ def hourly(authorization: str = Header(None)):
 
 @app.post("/api/v1/game/spin")
 def spin(authorization: str = Header(None)):
-
     player = authenticate(authorization)
 
     with database() as db:
-
         current = db.execute(
-            "SELECT * FROM players WHERE id=?",
+            "SELECT * FROM players WHERE id=%s FOR UPDATE",
             (player["id"],)
         ).fetchone()
 
         if current["energon"] < SPIN_COST:
-            raise HTTPException(
-                400, "Not enough Energon."
-            )
+            raise HTTPException(400, "Not enough Energon.")
 
-        # Server controls all random rewards.
         capsule = weighted_choice(CAPSULE_ODDS)
-        rarity = weighted_choice(
-            CAPSULE_CONTENTS[capsule]
-        )
-        transformer = random.choice(
-            TRANSFORMERS[rarity]
-        )
+        rarity = weighted_choice(CAPSULE_CONTENTS[capsule])
+        transformer = random.choice(TRANSFORMERS[rarity])
 
-        duplicate = db.execute(
-            """SELECT 1 FROM collection
-            WHERE player_id=? AND transformer=?""",
-            (player["id"], transformer)
-        ).fetchone() is not None
+        duplicate = owns_transformer(
+            db, player["id"], transformer
+        )
 
         db.execute(
             """UPDATE players
-            SET energon=energon-?,
-                spins=spins+1
-            WHERE id=?""",
+            SET energon=energon-%s, spins=spins+1
+            WHERE id=%s""",
             (SPIN_COST, player["id"])
         )
 
@@ -503,7 +509,7 @@ def spin(authorization: str = Header(None)):
             db.execute(
                 """INSERT INTO collection
                 (player_id, transformer, rarity, obtained_at)
-                VALUES (?, ?, ?, ?)""",
+                VALUES (%s, %s, %s, %s)""",
                 (
                     player["id"],
                     transformer,
@@ -540,14 +546,13 @@ QUIZ_BANK = [
 
 @app.post("/api/v1/quiz/start")
 def quiz_start(authorization: str = Header(None)):
-
     player = authenticate(authorization)
     today = str(date.today())
 
     with database() as db:
         existing = db.execute(
             """SELECT id FROM quiz_sessions
-            WHERE player_id=? AND quiz_date=?""",
+            WHERE player_id=%s AND quiz_date=%s""",
             (player["id"], today)
         ).fetchone()
 
@@ -560,10 +565,7 @@ def quiz_start(authorization: str = Header(None)):
         quiz_id = secrets.token_urlsafe(16)
 
         questions = [
-            {
-                "question": item[0],
-                "options": item[1]
-            }
+            {"question": item[0], "options": item[1]}
             for item in selected
         ]
 
@@ -572,7 +574,7 @@ def quiz_start(authorization: str = Header(None)):
         db.execute(
             """INSERT INTO quiz_sessions
             (id, player_id, questions, answers, quiz_date)
-            VALUES (?, ?, ?, ?, ?)""",
+            VALUES (%s, %s, %s, %s, %s)""",
             (
                 quiz_id,
                 player["id"],
@@ -593,14 +595,12 @@ def quiz_submit(
     data: QuizSubmit,
     authorization: str = Header(None)
 ):
-
     player = authenticate(authorization)
 
     with database() as db:
-
         session = db.execute(
             """SELECT * FROM quiz_sessions
-            WHERE id=? AND player_id=?""",
+            WHERE id=%s AND player_id=%s FOR UPDATE""",
             (data.quiz_id, player["id"])
         ).fetchone()
 
@@ -613,27 +613,25 @@ def quiz_submit(
             raise HTTPException(400, "Answer all five questions.")
 
         correct = sum(
-            1 for given, expected in zip(
-                data.answers, correct_answers
-            )
+            1 for given, expected in zip(data.answers, correct_answers)
             if given.strip().lower() == expected.lower()
         )
 
         reward = 50 if correct == 5 else 0
 
         db.execute(
-            "UPDATE quiz_sessions SET completed=1 WHERE id=?",
+            "UPDATE quiz_sessions SET completed=1 WHERE id=%s",
             (data.quiz_id,)
         )
 
         if reward:
             db.execute(
-                "UPDATE players SET energon=energon+? WHERE id=?",
+                "UPDATE players SET energon=energon+%s WHERE id=%s",
                 (reward, player["id"])
             )
 
         balance = db.execute(
-            "SELECT energon FROM players WHERE id=?",
+            "SELECT energon FROM players WHERE id=%s",
             (player["id"],)
         ).fetchone()["energon"]
 
@@ -651,7 +649,6 @@ def quiz_submit(
 
 @app.get("/api/v1/trades")
 def list_trades(authorization: str = Header(None)):
-
     player = authenticate(authorization)
 
     with database() as db:
@@ -661,8 +658,8 @@ def list_trades(authorization: str = Header(None)):
             FROM trades t
             JOIN players s ON t.sender_id=s.id
             JOIN players p ON t.target_id=p.id
-            WHERE (sender_id=? OR target_id=?)
-            AND status='pending'""",
+            WHERE (t.sender_id=%s OR t.target_id=%s)
+            AND t.status='pending'""",
             (player["id"], player["id"])
         ).fetchall()
 
@@ -686,33 +683,31 @@ def create_trade(
     data: TradeRequest,
     authorization: str = Header(None)
 ):
-
     player = authenticate(authorization)
 
     with database() as db:
-
         target = db.execute(
-            "SELECT * FROM players WHERE username=?",
-            (data.target_username,)
+            "SELECT * FROM players WHERE LOWER(username)=LOWER(%s)",
+            (data.target_username.strip(),)
         ).fetchone()
 
         if not target or target["id"] == player["id"]:
             raise HTTPException(400, "Invalid target player.")
 
         if not owns_transformer(
-            player["id"], data.offered_transformer
+            db, player["id"], data.offered_transformer
         ):
             raise HTTPException(400, "You don't own that Transformer.")
 
         if not owns_transformer(
-            target["id"], data.requested_transformer
+            db, target["id"], data.requested_transformer
         ):
             raise HTTPException(400, "Target doesn't own requested Transformer.")
 
         db.execute(
             """INSERT INTO trades
             (sender_id, target_id, offered, requested, created_at)
-            VALUES (?, ?, ?, ?, ?)""",
+            VALUES (%s, %s, %s, %s, %s)""",
             (
                 player["id"],
                 target["id"],
@@ -731,13 +726,11 @@ def trade_action(
     data: TradeAction,
     authorization: str = Header(None)
 ):
-
     player = authenticate(authorization)
 
     with database() as db:
-
         trade = db.execute(
-            "SELECT * FROM trades WHERE id=?",
+            "SELECT * FROM trades WHERE id=%s FOR UPDATE",
             (trade_id,)
         ).fetchone()
 
@@ -745,59 +738,68 @@ def trade_action(
             raise HTTPException(404, "Trade not found.")
 
         if data.action == "accept":
-
             if trade["target_id"] != player["id"]:
                 raise HTTPException(403, "Not your trade.")
 
             if not owns_transformer(
-                trade["sender_id"], trade["offered"]
+                db, trade["sender_id"], trade["offered"]
             ) or not owns_transformer(
-                trade["target_id"], trade["requested"]
+                db, trade["target_id"], trade["requested"]
             ):
                 raise HTTPException(400, "Trade items unavailable.")
 
-            # Atomic swap within the database transaction.
+            rarity1 = get_rarity(trade["offered"])
+            rarity2 = get_rarity(trade["requested"])
+
             db.execute(
-                "DELETE FROM collection WHERE player_id=? AND transformer=?",
+                """DELETE FROM collection
+                WHERE player_id=%s AND transformer=%s""",
                 (trade["sender_id"], trade["offered"])
             )
+
             db.execute(
-                "DELETE FROM collection WHERE player_id=? AND transformer=?",
+                """DELETE FROM collection
+                WHERE player_id=%s AND transformer=%s""",
                 (trade["target_id"], trade["requested"])
             )
 
-            rarity1 = next(
-                r for r, bots in TRANSFORMERS.items()
-                if trade["offered"] in bots
-            )
-            rarity2 = next(
-                r for r, bots in TRANSFORMERS.items()
-                if trade["requested"] in bots
+            db.execute(
+                """INSERT INTO collection
+                (player_id, transformer, rarity, obtained_at)
+                VALUES (%s, %s, %s, %s)""",
+                (
+                    trade["sender_id"],
+                    trade["requested"],
+                    rarity2,
+                    time.time()
+                )
             )
 
             db.execute(
-                "INSERT INTO collection VALUES (?, ?, ?, ?)",
-                (trade["sender_id"], trade["requested"], rarity2, time.time())
-            )
-            db.execute(
-                "INSERT INTO collection VALUES (?, ?, ?, ?)",
-                (trade["target_id"], trade["offered"], rarity1, time.time())
+                """INSERT INTO collection
+                (player_id, transformer, rarity, obtained_at)
+                VALUES (%s, %s, %s, %s)""",
+                (
+                    trade["target_id"],
+                    trade["offered"],
+                    rarity1,
+                    time.time()
+                )
             )
 
             db.execute(
-                "UPDATE trades SET status='accepted' WHERE id=?",
+                "UPDATE trades SET status='accepted' WHERE id=%s",
                 (trade_id,)
             )
 
             return {"message": "Trade accepted!"}
 
         elif data.action == "cancel":
-
             if trade["sender_id"] != player["id"]:
                 raise HTTPException(403, "Not your trade.")
 
             db.execute(
-                "UPDATE trades SET status='cancelled' WHERE id=?",
+                "UPDATE trades SET status='cancelled' WHERE id=%s",
                 (trade_id,)
             )
 
@@ -825,7 +827,6 @@ def cancel_trade(
 
 @app.get("/api/v1/leaderboards")
 def leaderboard():
-
     with database() as db:
         rows = db.execute(
             """SELECT p.username,
@@ -854,7 +855,6 @@ def leaderboard():
 
 @app.get("/api/v1/showcases")
 def showcases():
-
     with database() as db:
         rows = db.execute(
             """SELECT p.username, s.transformer
@@ -878,18 +878,19 @@ def update_showcase(
     data: ShowcaseRequest,
     authorization: str = Header(None)
 ):
-
     player = authenticate(authorization)
 
-    if not owns_transformer(player["id"], data.transformer):
-        raise HTTPException(400, "You don't own that Transformer.")
-
     with database() as db:
+        if not owns_transformer(
+            db, player["id"], data.transformer
+        ):
+            raise HTTPException(400, "You don't own that Transformer.")
+
         db.execute(
             """INSERT INTO showcases (player_id, transformer)
-            VALUES (?, ?)
+            VALUES (%s, %s)
             ON CONFLICT(player_id)
-            DO UPDATE SET transformer=excluded.transformer""",
+            DO UPDATE SET transformer=EXCLUDED.transformer""",
             (player["id"], data.transformer)
         )
 
